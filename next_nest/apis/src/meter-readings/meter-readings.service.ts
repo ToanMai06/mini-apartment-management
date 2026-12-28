@@ -7,7 +7,7 @@ import { meterSegments, totalConsumption } from 'src/billing/meter-segments';
 import { DetailCode } from 'src/common/constants/error-codes';
 import { selectOne, selectRows } from 'src/common/database/query.util';
 import { AppException, ErrorDetail } from 'src/common/exceptions/app.exception';
-import { periodOf, previousPeriod, toVnDateTime } from 'src/common/utils/date.util';
+import { addPeriods, periodOf, previousPeriod, toVnDateTime } from 'src/common/utils/date.util';
 import { MeterType } from 'src/contracts/enums/contract.enum';
 import { FindMeterReadingsDto, SaveMeterReadingsDto } from './dto/meter-reading.dto';
 
@@ -84,6 +84,9 @@ export class MeterReadingsService {
       );
       if (!period) throw new AppException('PERIOD_NOT_FOUND');
 
+      // Cùng khóa phòng với phát hành hóa đơn. Hai kỳ liền nhau phải đọc mốc sau khi bên kia lưu xong.
+      const roomIds = [...new Set(dto.items.map((item) => item.roomId))];
+      await manager.query('select id from public.rooms where id = any($1::uuid[]) order by id for update', [roomIds]);
       const rows = await this.buildRows(manager, dto.period);
       const activeTypes = new Set(rows.map((r) => r.meterType));
       const billableRooms = new Set(rows.map((r) => r.roomId));
@@ -137,6 +140,7 @@ export class MeterReadingsService {
       }
       if (details.length > 0) throw new AppException('VALIDATION_ERROR', details);
 
+      await this.syncNextPeriod(manager, dto, roomIds);
       for (const item of dto.items) {
         const row = rows.find((r) => r.roomId === item.roomId && r.meterType === item.meterType) as Row;
         // Kỳ có thay công tơ: lưu bản chép phiếu đã duyệt (trigger kiểm tra khớp phiếu)
@@ -168,6 +172,39 @@ export class MeterReadingsService {
       const saved = await this.buildRows(manager, dto.period);
       return saved.filter((r) => dto.items.some((i) => i.roomId === r.roomId && i.meterType === r.meterType));
     });
+  }
+
+  // Chỉ kỳ kế tiếp phụ thuộc vào chỉ số vừa sửa. Hợp đồng mới thì dùng số bàn giao.
+  private async syncNextPeriod(manager: EntityManager, dto: SaveMeterReadingsDto, roomIds: string[]) {
+    const next = addPeriods(dto.period, 1);
+    const readings = await selectRows<ReadingRow & { replaced_old_final: number | null }>(
+      manager,
+      `select room_id, meter_type, previous_reading, current_reading, is_locked, replaced_old_final
+         from public.meter_readings where period = $1 and room_id = any($2::uuid[]) for update`,
+      [next, roomIds],
+    );
+    if (!readings.length) return;
+    const contracts = await this.calculator.billableContracts(manager, next);
+    const continuing = new Set(contracts.filter((c) => periodOf(c.start_date) < next).map((c) => c.room_id));
+    for (const [i, item] of dto.items.entries()) {
+      if (!continuing.has(item.roomId)) continue;
+      const row = readings.find((r) => r.room_id === item.roomId && r.meter_type === item.meterType);
+      if (!row || row.previous_reading === item.currentReading) continue;
+      if (row.is_locked) throw new AppException('METER_READING_LOCKED');
+      const limit = row.replaced_old_final ?? row.current_reading;
+      if (item.currentReading > limit) {
+        throw AppException.field(
+          `items[${i}].currentReading`,
+          DetailCode.READING_DECREASED,
+          `Chỉ số mới vượt chỉ số cuối công tơ kỳ ${next} (${limit})`,
+        );
+      }
+      await manager.query(
+        `update public.meter_readings set previous_reading = $1
+          where room_id = $2 and meter_type = $3 and period = $4`,
+        [item.currentReading, item.roomId, item.meterType, next],
+      );
+    }
   }
 
   /**
