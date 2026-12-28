@@ -10,7 +10,13 @@ import { buildOrderBy } from 'src/common/utils/sort.util';
 import { likeContains, sqlUnaccent } from 'src/common/utils/text.util';
 import { DebtsQueryDto, MonthRangeDto, OccupancyQueryDto } from './dto/report.dto';
 
-type DebtRow = {
+type DebtTotalsRow = {
+  total: number;
+  sum_total_balance: number;
+  sum_overdue_balance: number;
+};
+
+type DebtRow = DebtTotalsRow & {
   room_id: string;
   room_code: string;
   contract_id: string;
@@ -20,9 +26,6 @@ type DebtRow = {
   total_balance: number;
   overdue_balance: number;
   oldest_due_date: string;
-  total: number;
-  sum_total_balance: number;
-  sum_overdue_balance: number;
 };
 
 type RevenueRow = {
@@ -113,17 +116,22 @@ export class ReportsService {
       ? `limit ${where.param(query.pageSize)} offset ${where.param((query.page - 1) * query.pageSize)}`
       : '';
 
-    const rows = await selectRows<DebtRow>(
+    // Tổng và trang dùng chung một tập đã lọc. LEFT JOIN giữ tổng khi OFFSET vượt dòng cuối.
+    const rows = await selectRows<DebtRow | (DebtTotalsRow & { contract_id: null })>(
       this.dataSource.manager,
-      `select x.*, count(*) over () as total,
-              sum(x.total_balance) over () as sum_total_balance,
-              sum(x.overdue_balance) over () as sum_overdue_balance
-         from (${DEBT_SELECT}) x
-         ${where.sql}
-        order by ${orderBy} ${page}`,
+      `with filtered as (
+         select x.* from (${DEBT_SELECT}) x ${where.sql}
+       ), totals as (
+         select count(*) as total, coalesce(sum(total_balance), 0) as sum_total_balance,
+                coalesce(sum(overdue_balance), 0) as sum_overdue_balance
+           from filtered
+       ), page_rows as (
+         select x.* from filtered x order by ${orderBy} ${page}
+       )
+       select x.*, totals.* from totals left join page_rows x on true order by ${orderBy}`,
       where.params,
     );
-    const data = rows.map((r) => ({
+    const data = rows.filter((r): r is DebtRow => r.contract_id !== null).map((r) => ({
       roomId: r.room_id,
       roomCode: r.room_code,
       contractId: r.contract_id,

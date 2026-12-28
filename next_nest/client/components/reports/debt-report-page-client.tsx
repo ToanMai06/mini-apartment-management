@@ -69,7 +69,7 @@ function DebtReportContent() {
   const sort = sortDir === "desc" ? `-${sortField}` : sortField
   const query = { q: debouncedQuery || undefined, overdueOnly: overdueOnly || undefined, page, pageSize, sort }
 
-  const { data, isPending, isFetching, error, refetch } = useDebtReport(query)
+  const { data, isPending, isFetching, isPlaceholderData, error, refetch } = useDebtReport(query)
   // Lỗi khi chưa có dữ liệu cũ: không hiện số 0 hay "Không có công nợ" như thể đã tải xong
   const loadFailed = Boolean(error) && !data
   const exportMutation = useExportDebtReport()
@@ -79,6 +79,10 @@ function DebtReportContent() {
   const totals = meta?.totals
   const totalItems = meta?.totalItems ?? rows.length
   const totalPages = Math.max(1, meta?.totalPages ?? 1)
+  // Sau khi thu hết dòng cuối, chỉ chuyển trang theo kết quả thật của truy vấn hiện tại.
+  const outOfRange = !isPlaceholderData && !error && meta?.page === page && page > totalPages
+  if (outOfRange) setPage(totalPages)
+  const relocating = outOfRange || (isPlaceholderData && rows.length === 0 && totalItems > 0)
   const hasActiveFilters = searchInput.trim() !== "" || overdueOnly
 
   function resetFilters() {
@@ -253,7 +257,7 @@ function DebtReportContent() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {isPending ? (
+                {isPending || relocating ? (
                   Array.from({ length: 5 }).map((_, i) => (
                     <TableRow key={i}>
                       <TableCell colSpan={7} className="px-5">
@@ -280,7 +284,7 @@ function DebtReportContent() {
             </Table>
           </div>
 
-          {!isPending && totalItems > 0 ? (
+          {!isPending && !relocating && totalItems > 0 ? (
             <RangePagination
               unit="hợp đồng"
               totalItems={totalItems}
